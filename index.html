@@ -709,7 +709,7 @@ function visibleCalendarLessons(){return lessons.filter(calendarLessonVisible)}
 let individualBusy=false;
 const ADMIN_KEY='studentCourseAdminV1';
 function stableAdminJson(v){return JSON.stringify(v,(_k,x)=>x&&typeof x==='object'&&!Array.isArray(x)?Object.fromEntries(Object.keys(x).sort().map(k=>[k,x[k]])):x)}
-function adminMeta(){const m=analysisPrefs()[ADMIN_KEY]||{};return {lifecycle:m.lifecycle||{},starts:m.starts||{},replaces:m.replaces||{},packages:m.packages||{}}}
+function adminMeta(){const m=analysisPrefs()[ADMIN_KEY]||{};return {lifecycle:m.lifecycle||{},starts:m.starts||{},replaces:m.replaces||{},packages:m.packages||{},nonRenewals:m.nonRenewals||{}}}
 function adminStatus(s){let x=adminMeta().lifecycle[s.id];return s.active===false?(x==='paused'?'暫停上課':'已結束'):({trial:'試聽中',renew:'待續課',active:'上課中'})[x]||'上課中'}
 function taipeiToday(){return new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Taipei',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date())}
 function ownText(v,max){return v.length>0&&v.length<=max&&!/[<>&"'\x00-\x1f]/.test(v)}
@@ -721,7 +721,7 @@ async function saveAdminMeta(owner,change){
  for(let i=0;cloudPrefsBusy&&i<30;i++)await new Promise(r=>setTimeout(r,100));if(cloudPrefsBusy)throw Error('偏好設定同步中，請稍後重試');cloudPrefsBusy=true;
  try{
  // 保留最新雲端財務及分析設定，只更新學生／課程管理分支。
- const row=await readAdminPrefs(owner),old=row?.analysis?.[ADMIN_KEY]||{},m={lifecycle:{...(old.lifecycle||{})},starts:{...(old.starts||{})},replaces:{...(old.replaces||{})},packages:{...(old.packages||{})}};
+ const row=await readAdminPrefs(owner),old=row?.analysis?.[ADMIN_KEY]||{},m={lifecycle:{...(old.lifecycle||{})},starts:{...(old.starts||{})},replaces:{...(old.replaces||{})},packages:{...(old.packages||{})},nonRenewals:{...(old.nonRenewals||{})}};
  change(m);const analysis={...(row?.analysis||analysisPrefs()),[ADMIN_KEY]:m};
  if(user?.id!==owner)throw Error('登入帳號已變更');
  const payload={user_id:owner,analysis,updated_at:new Date().toISOString()};
@@ -729,7 +729,7 @@ async function saveAdminMeta(owner,change){
  const r=row?await db.from('tutor_preferences').update({analysis,updated_at:payload.updated_at}).eq('user_id',owner):await db.from('tutor_preferences').upsert(payload,{onConflict:'user_id',ignoreDuplicates:true});check(r.error);
  const verify=await readAdminPrefs(owner);{
    // JSONB key order is not guaranteed; compare each requested key by value.
-   const got=verify?.analysis?.[ADMIN_KEY]||{};if(!['lifecycle','starts','replaces','packages'].every(k=>Object.keys(m[k]).every(x=>stableAdminJson(got[k]?.[x])===stableAdminJson(m[k][x]))))throw Error('學生／課程附加設定未確認同步');
+   const got=verify?.analysis?.[ADMIN_KEY]||{};if(!['lifecycle','starts','replaces','packages','nonRenewals'].every(k=>Object.keys(m[k]).every(x=>stableAdminJson(got[k]?.[x])===stableAdminJson(m[k][x]))))throw Error('學生／課程附加設定未確認同步');
  }
  if(user?.id!==owner)throw Error('登入帳號已變更');cacheAdminPrefs(owner,m);
  }finally{cloudPrefsBusy=false}
@@ -797,6 +797,8 @@ async function saveIndividualPlan(){
  const [ss,ps,ls]=await Promise.all(['students','course_plans','lessons'].map(t=>ownedRows(t,owner)));if(user?.id!==owner)throw Error('登入帳號已變更');
  const s=ss.find(x=>x.id===sid&&x.active!==false&&!x.name.endsWith('（團課）'));if(!s)throw Error('請選擇上課中的個別學生');
  const old=oldId?ps.find(p=>p.id===oldId&&p.student_id===sid&&p.active!==false):null;if(oldId&&!old)throw Error('舊課程已變更，請重新同步');
+ const freshPrefs=await readAdminPrefs(owner);if(user?.id!==owner)throw Error('登入帳號已變更');
+ if(nonRenewalRecord(sid,subject,freshPrefs?.analysis?.[ADMIN_KEY])||old&&nonRenewalRecord(sid,old.subject,freshPrefs?.analysis?.[ADMIN_KEY]))throw Error('此科目已設定不續課，需先恢復續課才可修改課程設定');
  const wd=mode==='weekly'?weekday:null,st=mode==='weekly'?time+':00':null;
  if(ps.some(p=>p.id!==oldId&&p.student_id===sid&&p.active!==false&&p.subject===subject&&p.weekday===wd&&(p.start_time||null)===st))throw Error('相同科目與固定時段已存在，請選擇原課程編輯');
  const threshold=Math.max(Date.now(),Date.parse(start+'T00:00:00+08:00'));
@@ -970,24 +972,120 @@ async function savePackageCycle(){
  if(!sid||!subject||!validDay(start)||!rateText||!Number.isInteger(rate)||rate<1||rate>1000000||!Number.isInteger(qty)||qty<1||qty>1000||!Number.isInteger(usedBefore)||usedBefore<0||usedBefore>qty){msg.textContent='請確認學生、科目、日期、每堂教學收入及堂數（起算日前已上堂數不可超過總堂數）。';return}
  const s=students.find(x=>x.id===sid&&x.active!==false&&x.source!=='prepaid');if(!s||!plans.some(p=>p.student_id===sid&&p.subject===subject)){msg.textContent='請選擇有效課程。';return}
  const key=packageKey(sid,subject),existing=(packageRecords()[key]||[]).sort((a,b)=>a.start.localeCompare(b.start)),last=existing.at(-1);
+ if(nonRenewalRecord(sid,subject)){msg.textContent='此科目已不續課，請先恢復續課。';return}
  if(last&&start<last.start){msg.textContent='新一期起算日不得早於目前最新一期。';return}
  if(!confirm(s.name+'｜'+subject+'｜'+start+' 起｜'+qty+' 堂｜每堂 '+money(rate)+'。'+(last&&start===last.start?'更新本期設定。':'登記新一期。')+' 起算日前收入及收款均不更動。是否儲存？'))return;
  individualBusy=true;$('packageSave').disabled=true;
  try{
- await saveAdminMeta(owner,m=>{const arr=[...(m.packages[key]||[])].sort((a,b)=>a.start.localeCompare(b.start));if(arr.at(-1)?.start>start)throw Error('另一裝置已登記較新的期數');const entry={start,qty,usedBefore,rate};if(arr.at(-1)?.start===start)arr[arr.length-1]=entry;else arr.push(entry);m.packages[key]=arr});
+ await saveAdminMeta(owner,m=>{if(nonRenewalRecord(sid,subject,m))throw Error('請先恢復續課');const arr=[...(m.packages[key]||[])].sort((a,b)=>a.start.localeCompare(b.start));if(arr.at(-1)?.start>start)throw Error('另一裝置已登記較新的期數');const entry={start,qty,usedBefore,rate};if(arr.at(-1)?.start===start)arr[arr.length-1]=entry;else arr.push(entry);m.packages[key]=arr});
  await refresh();msg.textContent='已儲存 '+s.name+'｜'+subject+'｜'+start+' 起每堂 '+money(rate)+'。';notify(msg.textContent);
  }catch(e){msg.textContent='未能儲存：'+e.message;notify(msg.textContent,true)}
  finally{individualBusy=false;$('packageSave').disabled=false}
 }
+// 個別科目不續課：沿用帳號專屬偏好資料；不更動原計畫、付款、已完成的課堂。
+let nonRenewalBusy=false,oneOffBusy=false;
+function nonRenewalRecord(sid,subject,meta=adminMeta()){
+ const r=meta?.nonRenewals?.[packageKey(sid,subject)];
+ return r&&['waiting','ended'].includes(r.state)?r:null;
+}
+function nonRenewalForPlan(p,meta=adminMeta()){return !isGroupPlan(p)&&nonRenewalRecord(p.student_id,p.subject,meta)}
+function nonRenewalNeedsCompletion(sid,subject,l,meta=adminMeta()){
+ const r=meta?.nonRenewals?.[packageKey(sid,subject)];
+ const end=Date.parse(l.scheduled_start)+Number(l.duration_minutes||0)*60000;
+ if(!r||!Number.isFinite(end))return false;
+ if(Array.isArray(r.holdWindows)&&r.holdWindows.some(w=>end>Date.parse(w.start)&&end<=Date.parse(w.end)))return true;
+ return ['waiting','ended'].includes(r.state)&&end>Date.parse(r.markedAt);
+}
+function nonRenewalSnapshot(sid,subject,ss,ps,ls,meta,markedAt=new Date().toISOString()){
+ const s=ss.find(x=>x.id===sid&&x.active!==false&&x.source!=='prepaid'&&!x.name.endsWith('（團課）'));
+ const ids=new Set(ps.filter(p=>p.student_id===sid&&!isGroupPlan(p)).map(p=>p.id));
+ const rec=nonRenewalRecord(sid,subject,meta);
+ const latest=[...(meta?.packages?.[packageKey(sid,subject)]||[])].sort((a,b)=>a.start.localeCompare(b.start)).at(-1);
+ if(!s||!latest||latest.start>taipeiToday())throw Error('找不到目前套課，請重新同步');
+ const cutoff=Date.parse(rec?.markedAt||markedAt),same=ls.filter(l=>ids.has(l.plan_id)&&l.subject===subject&&packageDay(l)>=latest.start);
+ const used=Number(latest.usedBefore||0)+same.filter(l=>Number(l.rate)>0&&(l.status==='completed'||(['scheduled','rescheduled'].includes(l.status)&&!nonRenewalNeedsCompletion(sid,subject,l,meta)&&Date.parse(l.scheduled_start)+Number(l.duration_minutes||0)*60000<=cutoff&&Date.parse(l.scheduled_start)+Number(l.duration_minutes||0)*60000<=Date.now()))).length;
+ const pending=same.filter(l=>['scheduled','pending','rescheduled'].includes(l.status)&&(l.status==='pending'||Date.parse(l.scheduled_start)+Number(l.duration_minutes||0)*60000>Date.now()||Date.parse(l.scheduled_start)+Number(l.duration_minutes||0)*60000>cutoff)).sort(packageOrder);
+ return {s,rec,latest,remain:Math.max(0,latest.qty-used),pending,cutoff};
+}
+async function freshNonRenewal(owner,sid,subject){
+ const [ss,ps,ls,prefs]=await Promise.all([ownedRows('students',owner),ownedRows('course_plans',owner),ownedRows('lessons',owner),readAdminPrefs(owner)]);
+ if(user?.id!==owner)throw Error('登入帳號已變更');
+ const meta=prefs?.analysis?.[ADMIN_KEY]||{};
+ return {...nonRenewalSnapshot(sid,subject,ss,ps,ls,meta),ss,ps,ls,meta};
+}
+function pendingLabel(l){return fmt(l.scheduled_start)+'｜'+({pending:'待確認',scheduled:'已排定',rescheduled:'已調課'})[l.status]}
+async function updateNonRenewal(sid,subject,action){
+ if(!user||nonRenewalBusy||individualBusy||monthGenerating||oneOffBusy)return;
+ const owner=user.id,key=packageKey(sid,subject);nonRenewalBusy=true;let moved=false;
+ try{
+ const x=await freshNonRenewal(owner,sid,subject),name=x.s.name+'｜'+subject;
+ if(action==='resume'){
+  if(!x.rec)return;if(!confirm(name+'｜恢復續課？已取消的課堂不會復原。'))return;
+  await saveAdminMeta(owner,m=>{if(!nonRenewalRecord(sid,subject,m))throw Error('狀態已變更');m.nonRenewals[key]={state:'resumed',markedAt:x.rec.markedAt,holdWindows:[...(x.rec.holdWindows||[]),{start:x.rec.markedAt,end:new Date().toISOString()}]}});
+ }else if(action==='end'){
+  if(!x.rec||x.rec.state!=='waiting'||x.remain||x.pending.length)throw Error('尚有未完成堂數或未處理的預約，不能結束');
+  if(!confirm(name+'｜確認此科目已結束？其他科目、歷史與收款不受影響。'))return;
+  await saveAdminMeta(owner,m=>{if(nonRenewalRecord(sid,subject,m)?.state!=='waiting')throw Error('狀態已變更');m.nonRenewals[key]={...x.rec,state:'ended'}});
+ }else{
+  if(x.rec)throw Error('已設定不續課');
+  const future=x.pending.filter(l=>Date.parse(l.scheduled_start)>=Date.now()),past=x.pending.filter(l=>!future.includes(l));
+  // 不猜測要保留哪筆特別預約。以明確的時段選取保留項目；其餘只在二次確認後取消。
+  let keep=[];
+  if(future.length&&x.remain>past.length){
+   if(future.length<=x.remain-past.length)keep=future;
+   else{
+    const answer=prompt(name+'｜選擇需保留的已排課堂（最多 '+(x.remain-past.length)+' 堂）。\n'+future.map((l,i)=>(i+1)+'. '+pendingLabel(l)).join('\n')+'\n輸入編號，以逗號分隔；輸入 0 表示不保留，最後一堂待約。','0');
+    if(answer===null)return;const indexes=answer.trim()==='0'?[]:answer.trim().split(/[,，]/).map(t=>Number(t.trim()));
+    if(indexes.length>x.remain-past.length||new Set(indexes).size!==indexes.length||indexes.some(n=>!Number.isInteger(n)||n<1||n>future.length))throw Error('請輸入有效預約編號');
+    keep=indexes.map(n=>future[n-1]);
+   }
+  }
+  const targets=future.filter(l=>!keep.includes(l));
+  if(!confirm(name+'｜不續課，剩 '+x.remain+' 堂。停止自動排課；保留 '+keep.length+' 筆未來預約，不扣堂數。'+(targets.length?'\n將取消以下 '+targets.length+' 筆未開始課堂：\n'+targets.map(pendingLabel).join('\n'):'')+(past.length?'\n過去待處理的紀錄保留，請核對。':'')+'\n是否確認？'))return;
+  const verify=await freshNonRenewal(owner,sid,subject);
+  if(verify.rec||verify.remain!==x.remain||stableAdminJson(verify.pending)!==stableAdminJson(x.pending))throw Error('課堂已變更，請重新核對');
+  // 優先關閉自動排課，失敗時不偷偷復原或再刪課。
+  await saveAdminMeta(owner,m=>{if(nonRenewalRecord(sid,subject,m))throw Error('狀態已變更');m.nonRenewals[key]={state:'waiting',markedAt:new Date(x.cutoff).toISOString(),holdWindows:m.nonRenewals[key]?.holdWindows||[]}});
+  moved=true;
+  for(const l of targets){
+   if(user?.id!==owner||Date.parse(l.scheduled_start)<Date.now())throw Error('課堂時間或帳號已變更，請重新核對');
+   const r=await db.from('lessons').update({status:'cancelled'}).eq('user_id',owner).eq('id',l.id).eq('status',l.status).eq('scheduled_start',l.scheduled_start).select();check(r.error);
+   if(!r.data?.some(v=>v.id===l.id&&v.status==='cancelled'))throw Error('未確認取消特定課堂');
+  }
+ }
+ await refresh();notify(action==='resume'?'已恢復續課':action==='end'?'此科目已結束':'已設定不續課，歷史紀錄保留');
+ }catch(e){notify((moved?'已停止自動排課，請核對剩餘預約：':'未能完成：')+e.message,true);if(user?.id===owner)await refresh()}
+ finally{nonRenewalBusy=false}
+}
+function nonRenewalButtons(row,sid,subject,latest,remain,rec){
+ const make=(label,fn)=>{const btn=document.createElement('button');btn.type='button';btn.className='secondary';btn.textContent=label;btn.onclick=fn;row.append(btn)};
+ if(!rec){make('不續課',()=>updateNonRenewal(sid,subject,'mark'));return}
+ const snapshot=nonRenewalSnapshot(sid,subject,students,plans,lessons,adminMeta());
+ if(rec.state==='waiting'&&remain>0&&snapshot.pending.length<remain){
+  make('預約剩餘課堂',()=>{show('management');$('oneOffDetails').open=true;const p=plans.find(p=>p.student_id===sid&&p.subject===subject&&p.active!==false&&!isGroupPlan(p));if(p)$('newPlan').value=p.id;$('oneOffDetails').scrollIntoView({block:'start'})});
+ }
+ if(rec.state==='waiting'&&remain<=0&&!snapshot.pending.length)make('確認結束此科目',()=>updateNonRenewal(sid,subject,'end'));
+ make('恢復續課',()=>updateNonRenewal(sid,subject,'resume'));
+}
 function appendPackageHistory(a,b,home){
+
  for(const [key,raw] of Object.entries(packageRecords())){
  let sid,subject;try{[sid,subject]=JSON.parse(key)}catch{continue}
  const s=students.find(x=>x.id===sid);if(!s||!Array.isArray(raw)||!raw.length)continue;
  const history=[...raw].sort((a,b)=>a.start.localeCompare(b.start)),latest=history.at(-1),remain=latest.qty-packageUse(sid,subject,latest,null);
  const text=s.name+'｜'+subject+'｜'+(latest.start>taipeiToday()?'新期 '+latest.start+' 起，預定 ':'')+'剩餘 '+remain+' 堂'+(Number.isInteger(latest.rate)?'｜'+money(latest.rate)+'／堂':'');
- if(s.active!==false&&latest.start<=taipeiToday()&&remain<=2){for(const root of [a,home].filter(Boolean)){const d=document.createElement('div');d.className='group-pay';d.textContent=text+(remain<=0?'（待續課）':'（建議確認續課）');const btn=document.createElement('button');btn.className='secondary';btn.textContent='登記新一期';btn.onclick=()=>{show('management');$('packageDetails').open=true;$('packageStudent').value=sid;loadPackageSubjects();$('packageSubject').value=subject;$('packageStart').value=nextRenewalDate(latest.start);$('packageQty').value=latest.qty;$('packageUsed').value=0;syncPackageRate(true);$('packageDetails').scrollIntoView({block:'start'})};d.append(btn);root.append(d)}}
+ const rec=nonRenewalRecord(sid,subject);
+ if(s.active!==false&&latest.start<=taipeiToday()&&(remain<=2||rec)){
+  for(const root of [a,home].filter(Boolean)){
+   const d=document.createElement('div');d.className='group-pay';
+   const pending=rec&&nonRenewalSnapshot(sid,subject,students,plans,lessons,adminMeta()).pending.length;
+   d.textContent=text+(rec?(rec.state==='ended'?'（此科目已結束）':remain<=0?(pending?'（不續課｜尚有預約待核對）':'（不續課｜已上完待確認結束）'):'（不續課｜'+(pending?'有 '+pending+' 堂預約待處理':'待約')+'）'):(remain<=0?'（待續課）':'（建議確認續課）'));
+   if(!rec){const btn=document.createElement('button');btn.className='secondary';btn.textContent='登記新一期';btn.onclick=()=>{show('management');$('packageDetails').open=true;$('packageStudent').value=sid;loadPackageSubjects();$('packageSubject').value=subject;$('packageStart').value=nextRenewalDate(latest.start);$('packageQty').value=latest.qty;$('packageUsed').value=0;syncPackageRate(true);$('packageDetails').scrollIntoView({block:'start'})};d.append(btn)}
+   nonRenewalButtons(d,sid,subject,latest,remain,rec);root.append(d);
+  }
+ }
  const dd=document.createElement('details'),sum=document.createElement('summary');sum.textContent=text+'｜已登記 '+history.length+' 期、續課 '+Math.max(0,history.length-1)+' 次';dd.append(sum);
- const edit=document.createElement('button');edit.type='button';edit.className='secondary';edit.textContent='確認／修改本期教學收入';edit.onclick=()=>{show('management');$('packageDetails').open=true;$('packageStudent').value=sid;loadPackageSubjects();$('packageSubject').value=subject;$('packageStart').value=latest.start;$('packageQty').value=latest.qty;$('packageUsed').value=latest.usedBefore||0;syncPackageRate(true);$('packageDetails').scrollIntoView({block:'start'})};if(s.active!==false){dd.append(edit);const renew=document.createElement('button');renew.type='button';renew.className='secondary';renew.textContent='登記新一期';renew.onclick=()=>{show('management');$('packageDetails').open=true;$('packageStudent').value=sid;loadPackageSubjects();$('packageSubject').value=subject;$('packageStart').value=nextRenewalDate(latest.start);$('packageQty').value=latest.qty;$('packageUsed').value=0;syncPackageRate(true);$('packageDetails').scrollIntoView({block:'start'})};dd.append(renew)}
+ const edit=document.createElement('button');edit.type='button';edit.className='secondary';edit.textContent='確認／修改本期教學收入';edit.onclick=()=>{show('management');$('packageDetails').open=true;$('packageStudent').value=sid;loadPackageSubjects();$('packageSubject').value=subject;$('packageStart').value=latest.start;$('packageQty').value=latest.qty;$('packageUsed').value=latest.usedBefore||0;syncPackageRate(true);$('packageDetails').scrollIntoView({block:'start'})};if(s.active!==false){if(!rec)dd.append(edit);const renew=document.createElement('button');renew.type='button';renew.className='secondary';renew.textContent='登記新一期';renew.onclick=()=>{show('management');$('packageDetails').open=true;$('packageStudent').value=sid;loadPackageSubjects();$('packageSubject').value=subject;$('packageStart').value=nextRenewalDate(latest.start);$('packageQty').value=latest.qty;$('packageUsed').value=0;syncPackageRate(true);$('packageDetails').scrollIntoView({block:'start'})};if(!rec)dd.append(renew);nonRenewalButtons(dd,sid,subject,latest,remain,rec)}
  history.forEach((p,i)=>{const line=document.createElement('p'),used=packageUse(sid,subject,p,history[i+1]?.start);line.textContent='第 '+(i+1)+' 期｜'+p.start+' 起｜'+p.qty+' 堂｜已上 '+used+' 堂｜剩 '+(p.qty-used)+' 堂'+(Number.isInteger(p.rate)?'｜每堂教學收入 '+money(p.rate):'｜教學收入按原課堂金額');dd.append(line)});b.append(dd);
  }
 }
@@ -1147,6 +1245,9 @@ function isPrivateAutoReceipt(studentId,date){
 // Explicit exceptions remain unchanged. Scheduled/rescheduled lessons become
 // completed after their end; pending lessons require confirmation.
 function effectiveStatus(l){
+  // 不續課後的未開始／補課紀錄須確認實際完成；以前已完成的歷史不重算。
+  const p=plans.find(x=>x.id===l.plan_id);
+  if(p&&nonRenewalNeedsCompletion(p.student_id,l.subject,l)&&['scheduled','rescheduled'].includes(l.status))return l.status;
   if(l.status==='scheduled'||l.status==='rescheduled'){
     const end=Date.parse(l.scheduled_start)+Number(l.duration_minutes||0)*60000;
     if(Number.isFinite(end)&&Date.now()>=end)return 'completed';
@@ -1498,7 +1599,7 @@ let monthGenerating=false;
 function monthlyFixedCandidates(owner,month,meta){
  const [y,m]=month.split('-').map(Number),days=new Date(Date.UTC(y,m,0)).getUTCDate(),rows=[];
  const planById=new Map(plans.map(p=>[p.id,p]));
- const fixed=plans.filter(p=>p.active&&activeStudentPlan(p)&&p.weekday!==null&&p.weekday!==undefined&&p.start_time);
+ const fixed=plans.filter(p=>p.active&&activeStudentPlan(p)&&!nonRenewalForPlan(p,meta)&&p.weekday!==null&&p.weekday!==undefined&&p.start_time);
  const sameTime=(l,iso)=>[l.scheduled_start,l.original_start].some(t=>t&&Date.parse(t)===Date.parse(iso));
  for(let day=1;day<=days;day++){
   const weekday=new Date(Date.UTC(y,m-1,day)).getUTCDay(),date=month+'-'+String(day).padStart(2,'0');
@@ -1521,7 +1622,7 @@ function priorGroupMonth(rules,name,month){
   .filter(x=>x.key[0]===name&&x.key[1]<month).sort((a,b)=>b.key[1].localeCompare(a.key[1]))[0];
 }
 async function generateMonth(){
- if(!user||monthGenerating||fixedBusy||groupSaving)return;
+ if(!user||monthGenerating||fixedBusy||groupSaving||nonRenewalBusy||oneOffBusy)return;
  const owner=user.id,month=$('month').value,btn=$('generateMonthBtn');
  if(!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)){notify('請先選擇有效月份',true);return}
  monthGenerating=true;groupSaving=true;btn.disabled=true;btn.textContent='檢查課表中…';
@@ -1561,6 +1662,8 @@ async function generateMonth(){
   assertOwner();
   if(!confirm('建立 '+month+' 固定課表？\n一對一：'+individual.length+' 堂\n團課：'+groupRows.length+' 堂'+(details.length?'\n'+details.join('\n'):'')+'\n已有課堂（含取消及調課）會跳過，不修改既有薪資或收款。'+warning+missingHint))return;
   assertOwner();
+  const currentPrefs=await readAdminPrefs(owner);assertOwner();
+  if(individual.some(row=>{const p=planById.get(row.plan_id);return p&&nonRenewalForPlan(p,currentPrefs?.analysis?.[ADMIN_KEY]||{})}))throw Error('某科目已設定不續課，請重新預覽；尚未建立課堂');
   if(individual.length)check((await db.from('lessons').upsert(individual,{onConflict:'plan_id,scheduled_start',ignoreDuplicates:true})).error);
   assertOwner();
   if(groupRows.length)check((await db.from('lessons').upsert(groupRows,{onConflict:'id',ignoreDuplicates:true})).error);
@@ -1569,7 +1672,29 @@ async function generateMonth(){
  }catch(e){notify('建立課表未能完成：'+e.message+'。請同步後重試，已建立的課堂不會重複。',true);if(user?.id===owner)await refresh()}
  finally{monthGenerating=false;groupSaving=false;btn.disabled=false;btn.textContent='建立所選月份課表'}
 }
-async function setStatus(id,status){const l=lessons.find(x=>x.id===id);if(!l||!user)return;if(studentForLesson(l)?.active===false&&Date.parse(l.scheduled_start)>=Date.now()&&status!=='cancelled'){notify('學生已停課，請先恢復上課',true);render();return}try{check((await db.from('lessons').update({status}).eq('id',id).eq('user_id',user.id)).error);await refresh()}catch(e){notify(e.message,true)}}async function moveLesson(id){let l=lessons.find(x=>x.id===id);if(!l||studentForLesson(l)?.active===false){notify('學生已停課，請先恢復上課',true);return}let p=tzParts(l.scheduled_start);let old=`${p.year}-${p.month}-${p.day}T${p.hour}:${p.minute}`;let value=prompt('輸入新的上課時間（台灣時間，格式 YYYY-MM-DDTHH:mm）',old);if(!value)return;let date=new Date(value);if(Number.isNaN(date.getTime())){notify('日期格式不正確',true);return}try{check((await db.from('lessons').update({scheduled_start:localIso(value),original_start:l.original_start||l.scheduled_start,status:'scheduled'}).eq('id',id)).error);notify('調課成功，保留同一堂紀錄，不重複計費');await refresh()}catch(e){notify(e.message,true)}}async function addLesson(){let p=plans.find(x=>x.id===$('newPlan').value),v=$('newStart').value;if(!p||!v){notify('請選擇課程與日期',true);return}if(!activeStudentPlan(p)){notify('學生已停課，請先恢復上課',true);return}try{check((await db.from('lessons').insert({user_id:user.id,plan_id:p.id,scheduled_start:localIso(v),duration_minutes:p.duration_minutes,rate:p.rate,subject:p.subject,prep_minutes:p.prep_minutes,status:$('newStatus').value})).error);notify('已新增課程');await refresh()}catch(e){notify(e.message,true)}}let paymentSaving=false,paymentRequestId=null,paymentSignature='';
+async function setStatus(id,status){const l=lessons.find(x=>x.id===id);if(!l||!user)return;if(studentForLesson(l)?.active===false&&Date.parse(l.scheduled_start)>=Date.now()&&status!=='cancelled'){notify('學生已停課，請先恢復上課',true);render();return}try{const owner=user.id,p=plans.find(x=>x.id===l.plan_id);if(p&&!isGroupPlan(p)&&status!=='cancelled'){
+ const prefs=await readAdminPrefs(owner);if(user?.id!==owner)throw Error('登入帳號已變更');
+ const nr=nonRenewalRecord(p.student_id,l.subject,prefs?.analysis?.[ADMIN_KEY]);
+ if(nr&&l.status==='cancelled')throw Error('不續課的取消紀錄不可直接恢復，請重新預約剩餘堂數');
+ if(nr&&status==='completed'&&Date.parse(l.scheduled_start)>Date.now())throw Error('此課尚未到上課時間，請實際上完再登記完成');
+ }check((await db.from('lessons').update({status}).eq('id',id).eq('user_id',owner)).error);await refresh()}catch(e){notify(e.message,true)}}async function moveLesson(id){let l=lessons.find(x=>x.id===id);if(!l||studentForLesson(l)?.active===false){notify('學生已停課，請先恢復上課',true);return}let p=tzParts(l.scheduled_start);let old=`${p.year}-${p.month}-${p.day}T${p.hour}:${p.minute}`;let value=prompt('輸入新的上課時間（台灣時間，格式 YYYY-MM-DDTHH:mm）',old);if(!value)return;let date=new Date(value);if(Number.isNaN(date.getTime())){notify('日期格式不正確',true);return}try{const owner=user.id,p=plans.find(x=>x.id===l.plan_id);if(p&&!isGroupPlan(p)){const prefs=await readAdminPrefs(owner);if(user?.id!==owner)throw Error('登入帳號已變更');if(nonRenewalRecord(p.student_id,l.subject,prefs?.analysis?.[ADMIN_KEY])&&!['scheduled','pending','rescheduled'].includes(l.status))throw Error('不續課的歷史或取消紀錄不能調課，請重新預約剩餘堂數')}check((await db.from('lessons').update({scheduled_start:localIso(value),original_start:l.original_start||l.scheduled_start,status:'scheduled'}).eq('id',id).eq('user_id',owner)).error);notify('調課成功，保留同一堂紀錄，不重複計費');await refresh()}catch(e){notify(e.message,true)}}async function addLesson(){
+ const p=plans.find(x=>x.id===$('newPlan').value),v=$('newStart').value;
+ if(!p||!v||!user||oneOffBusy||nonRenewalBusy||monthGenerating){notify('請選擇課程與日期',true);return}
+ if(!activeStudentPlan(p)){notify('學生已停課，請先恢復上課',true);return}
+ const owner=user.id;oneOffBusy=true;
+ try{
+ const prefs=await readAdminPrefs(owner);if(user?.id!==owner)throw Error('登入帳號已變更');
+ let status=$('newStatus').value;
+ if(nonRenewalRecord(p.student_id,p.subject,prefs?.analysis?.[ADMIN_KEY])){
+  const x=await freshNonRenewal(owner,p.student_id,p.subject);
+  if(x.rec?.state!=='waiting'||x.remain<=x.pending.length||!x.ps.some(v=>v.id===p.id&&v.active!==false&&v.student_id===p.student_id&&v.subject===p.subject))throw Error('此科目沒有可再預約的剩餘堂數或課程設定已異動，請重新同步');
+  if(!['scheduled','pending','rescheduled'].includes(status)||Date.parse(localIso(v))<Date.now())throw Error('請選未來日期與已排定或待確認狀態；課後再確認完成');
+ }
+ if(user?.id!==owner)throw Error('登入帳號已變更');
+ check((await db.from('lessons').insert({user_id:owner,plan_id:p.id,scheduled_start:localIso(v),duration_minutes:p.duration_minutes,rate:p.rate,subject:p.subject,prep_minutes:p.prep_minutes,status})).error);notify('已新增課程');await refresh()
+ }catch(e){notify(e.message,true)}finally{oneOffBusy=false}
+}
+let paymentSaving=false,paymentRequestId=null,paymentSignature='';
 function paymentInput(){const kind=$('payKind').value;return {user_id:user.id,student_id:$('payStudent').value||null,amount:Number($('payAmount').value),paid_on:$('payDate').value,kind,lessons_credited:kind==='prepaid'?Number($('payCredit').value):0}}
 function paymentFingerprint(p){return JSON.stringify([p.student_id,p.amount,p.paid_on,p.kind,p.lessons_credited])}
 async function addPayment(){
